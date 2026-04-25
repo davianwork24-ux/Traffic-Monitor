@@ -1,0 +1,347 @@
+from flask import Flask, render_template_string, jsonify
+from scapy.all import sniff, IP, TCP, UDP
+import threading
+import time
+from collections import defaultdict, deque
+import requests
+
+app = Flask(__name__)
+
+# =========================
+# CONFIG
+# =========================
+WINDOW_SIZE = 10
+SPIKE_THRESHOLD = 200
+GEO_CACHE = {}
+COMMON_PORTS = [80, 443, 53]
+
+# =========================
+# DATA STRUCTURES
+# =========================
+flows = defaultdict(int)
+src_talkers = defaultdict(int)
+dst_talkers = defaultdict(int)
+packet_times = deque()
+anomalies = []
+geo_data = {}
+connection_times = defaultdict(list)
+port_scan_tracker = defaultdict(set)
+
+device_history = defaultdict(lambda: {
+    "first_seen": None,
+    "last_seen": None,
+    "count": 0
+})
+
+# =========================
+# GEO LOOKUP
+# =========================
+def get_geo(ip):
+    if ip in GEO_CACHE:
+        return GEO_CACHE[ip]
+    try:
+        res = requests.get(f"http://ip-api.com/json/{ip}", timeout=2).json()
+        GEO_CACHE[ip] = f"{res.get('country')} ({res.get('city')})" if res.get('status') == 'success' else "Unknown"
+    except:
+        GEO_CACHE[ip] = "Lookup Failed"
+    return GEO_CACHE[ip]
+
+# =========================
+# FLOW KEY
+# =========================
+def get_flow_key(pkt):
+    if IP in pkt:
+        src = pkt[IP].src
+        dst = pkt[IP].dst
+        proto = pkt[IP].proto
+
+        sport = dport = 0
+        if TCP in pkt:
+            sport = pkt[TCP].sport
+            dport = pkt[TCP].dport
+        elif UDP in pkt:
+            sport = pkt[UDP].sport
+            dport = pkt[UDP].dport
+
+        return (src, dst, sport, dport, proto)
+    return None
+
+# =========================
+# DEVICE TRACKING
+# =========================
+def update_device(ip, now):
+    d = device_history[ip]
+    if d["first_seen"] is None:
+        d["first_seen"] = now
+    d["last_seen"] = now
+    d["count"] += 1
+
+# =========================
+# PACKET PROCESSING
+# =========================
+def process_packet(pkt):
+    now = time.time()
+    packet_times.append(now)
+
+    while packet_times and now - packet_times[0] > WINDOW_SIZE:
+        packet_times.popleft()
+
+    key = get_flow_key(pkt)
+    if key:
+        src, dst, sport, dport, proto = key
+
+        flows[key] += 1
+        src_talkers[src] += 1
+        dst_talkers[dst] += 1
+        connection_times[(src, dst)].append(now)
+        port_scan_tracker[src].add(dport)
+
+        update_device(src, now)
+        update_device(dst, now)
+
+        if not src.startswith(("192.168", "10.", "224.")):
+            geo_data[src] = get_geo(src)
+        if not dst.startswith(("192.168", "10.", "224.")):
+            geo_data[dst] = get_geo(dst)
+
+        if len(port_scan_tracker[src]) > 10:
+            anomalies.append({"type": "Port Scan", "detail": f"{src} scanning ports"})
+
+        times = connection_times[(src, dst)]
+        if len(times) > 5 and (times[-1] - times[0]) < 2:
+            anomalies.append({"type": "Burst", "detail": f"{src} → {dst}"})
+
+        if TCP in pkt and pkt[TCP].flags == 0x04:
+            anomalies.append({"type": "RST", "detail": f"{src} reset packets"})
+
+        if dst.startswith("224.") or src.startswith("224."):
+            anomalies.append({
+                "type": "Multicast",
+                "detail": f"{src} → {dst}",
+                "level": "safe"
+            })
+
+    if len(packet_times) > SPIKE_THRESHOLD:
+        anomalies.append({"type": "Spike", "detail": "Traffic spike detected"})
+
+    if len(anomalies) > 40:
+        anomalies.pop(0)
+
+# =========================
+# SNIFFER
+# =========================
+def start_sniffing():
+    sniff(prn=process_packet, store=False)
+
+# =========================
+# 🚀 IP COLOR SYSTEM
+# =========================
+def color_from_ip(ip):
+    hash_val = 0
+    for c in ip:
+        hash_val = ord(c) + ((hash_val << 5) - hash_val)
+    hue = hash_val % 360
+    return f"hsl({hue}, 70%, 60%)"
+
+# =========================
+# ROUTE
+# =========================
+@app.route('/')
+def index():
+    return render_template_string("""
+<html>
+<head>
+<title>Network Monitor</title>
+
+<style>
+    body {
+        margin: 0;
+        font-family: 'Segoe UI', sans-serif;
+        background: radial-gradient(circle at top, #0f172a, #000);
+        color: #e5e7eb;
+    }
+
+    header {
+        padding: 18px;
+        text-align: center;
+        font-size: 20px;
+        font-weight: bold;
+        background: rgba(255,255,255,0.03);
+        border-bottom: 1px solid rgba(255,255,255,0.1);
+        position: sticky;
+        top: 0;
+    }
+
+    .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+        gap: 12px;
+        padding: 12px;
+    }
+
+    .card {
+        background: rgba(255,255,255,0.05);
+        border-radius: 14px;
+        padding: 10px;
+        max-height: 320px;
+        overflow: auto;
+        border: 1px solid rgba(255,255,255,0.08);
+    }
+
+    h2 {
+        font-size: 13px;
+        color: #38bdf8;
+    }
+
+    .item {
+        padding: 6px;
+        margin: 5px 0;
+        border-radius: 8px;
+        background: rgba(255,255,255,0.04);
+        font-size: 12px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }
+
+    .badge {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        flex-shrink: 0;
+    }
+
+    .safe { color: #38bdf8; }
+    .alert { color: #fb7185; }
+</style>
+</head>
+
+<body>
+
+<header>Network Behavior Monitor</header>
+
+<div class="grid">
+
+    <div class="card">
+        <h2>Top Talkers</h2>
+        <div id="src"></div>
+    </div>
+
+    <div class="card">
+        <h2>Connections</h2>
+        <div id="flows"></div>
+    </div>
+
+    <div class="card">
+        <h2>Geo</h2>
+        <div id="geo"></div>
+    </div>
+
+    <div class="card">
+        <h2>Devices</h2>
+        <div id="devices"></div>
+    </div>
+
+    <div class="card">
+        <h2>Events</h2>
+        <div id="alerts"></div>
+    </div>
+
+</div>
+
+<script>
+
+function colorFromIP(ip) {
+    let hash = 0;
+    for (let i = 0; i < ip.length; i++) {
+        hash = ip.charCodeAt(i) + ((hash << 5) - hash);
+    }
+    let hue = hash % 360;
+    return `hsl(${hue}, 70%, 60%)`;
+}
+
+function formatLine(line) {
+    let ip = line.match(/\\b\\d{1,3}(\\.\\d{1,3}){3}\\b/);
+    if (!ip) return line;
+
+    ip = ip[0];
+    let color = colorFromIP(ip);
+
+    return `
+        <span class="badge" style="background:${color}"></span>
+        <span style="color:${color}; font-weight:600">${line}</span>
+    `;
+}
+
+async function poll() {
+    let src = await (await fetch('/top-src')).json();
+    let flows = await (await fetch('/flows')).json();
+    let geo = await (await fetch('/geo')).json();
+    let alerts = await (await fetch('/anomalies')).json();
+    let devices = await (await fetch('/devices')).json();
+
+    document.getElementById('src').innerHTML =
+        src.map(x => `<div class='item'>${formatLine(x)}</div>`).join('');
+
+    document.getElementById('flows').innerHTML =
+        flows.map(x => `<div class='item'>${formatLine(x)}</div>`).join('');
+
+    document.getElementById('geo').innerHTML =
+        geo.map(x => `<div class='item'>${formatLine(x)}</div>`).join('');
+
+    document.getElementById('devices').innerHTML =
+        devices.map(x => `<div class='item'>${formatLine(x)}</div>`).join('');
+
+    document.getElementById('alerts').innerHTML =
+        alerts.map(x => `
+            <div class='item ${x.level === "safe" ? "safe" : "alert"}'>
+                ${x.type}: ${x.detail}
+            </div>
+        `).join('');
+
+    setTimeout(poll, 2500);
+}
+
+poll();
+
+</script>
+
+</body>
+</html>
+""")
+
+# =========================
+# API
+# =========================
+@app.route('/devices')
+def devices():
+    return jsonify([
+        f"{ip} | packets: {d['count']}"
+        for ip, d in device_history.items()
+    ])
+
+@app.route('/top-src')
+def top_src():
+    top = sorted(src_talkers.items(), key=lambda x: x[1], reverse=True)[:10]
+    return jsonify([f"{ip} → {c}" for ip, c in top])
+
+@app.route('/flows')
+def flows_route():
+    top = sorted(flows.items(), key=lambda x: x[1], reverse=True)[:10]
+    return jsonify([f"{k} → {v}" for k, v in top])
+
+@app.route('/geo')
+def geo():
+    return jsonify([f"{ip} → {loc}" for ip, loc in geo_data.items()])
+
+@app.route('/anomalies')
+def anomalies_route():
+    return jsonify(anomalies)
+
+# =========================
+# MAIN
+# =========================
+if __name__ == '__main__':
+    threading.Thread(target=start_sniffing, daemon=True).start()
+    app.run(host='0.0.0.0', port=8000)
+                                          
